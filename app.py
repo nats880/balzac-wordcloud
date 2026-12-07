@@ -197,6 +197,10 @@ def get_text(work_index, lang):
 MASC_ARTICLES = {"le", "un", "ce", "cet", "du", "au"}
 FEM_ARTICLES = {"la", "une", "cette", "ma", "ta", "sa"}
 
+# spaCy's French dictionary treats madame as a form of monsieur: keep them apart.
+LEMMA_FIXES = {"madame": "madame", "mesdames": "madame",
+               "mademoiselle": "mademoiselle", "mesdemoiselles": "mademoiselle"}
+
 
 @st.cache_resource(show_spinner=False)
 def load_nlp(lang):
@@ -224,6 +228,7 @@ def analyse(work_index, lang):
                 if not tok.is_alpha:
                     continue
                 lemma = tok.text if tok.pos_ == "PROPN" else tok.lemma_.lower()
+                lemma = LEMMA_FIXES.get(tok.lower_, lemma)
                 gender = tok.morph.get("Gender")
                 prev = doc[tok.i - 1].lower_ if tok.i > 0 else ""
                 article = "Masc" if prev in MASC_ARTICLES else "Fem" if prev in FEM_ARTICLES else ""
