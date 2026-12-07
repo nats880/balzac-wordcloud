@@ -694,6 +694,7 @@ with tab_vocab:
 
         wanted = {"Nouns": "NOUN", "Adjectives": "ADJ", "Verbs": "VERB", "Adverbs": "ADV"}
         vocab = table[table["pos"].isin([wanted[t] for t in vocab_types])].head(n_words).copy()
+        vocab["rank"] = range(1, len(vocab) + 1)   # rank within this list, without names
 
         meanings = {}
         if show_meanings and len(vocab):
