@@ -7,7 +7,8 @@ import html
 import io
 import json
 import re
-from concurrent.futures import ThreadPoolExecutor
+import time
+import unicodedata
 from urllib.parse import quote
 
 import numpy as np
@@ -114,7 +115,8 @@ BACKGROUNDS = ["white", "black", "lightyellow", "lightgrey"]
 SHAPES = ["Rectangle", "Circle", "Heart"]
 
 ILLUSTRATION = re.compile(r"\[Illustration[^\]]*\]")
-USER_AGENT = {"User-Agent": "BalzacWordClouds/1.0 (educational Streamlit app)"}
+# Wikimedia asks every app to name itself and give a contact address.
+USER_AGENT = {"User-Agent": "BalzacWordClouds/1.1 (https://balzac-wordcloud.streamlit.app; educational app)"}
 
 
 # ---------------------------------------------------------------------------
@@ -211,14 +213,32 @@ def analyse(work_index, lang):
         for sent in doc.sents:
             sid = len(sentences)
             sentences.append(sent.text)
+            first = True
             for tok in sent:
                 if not tok.is_alpha:
                     continue
                 lemma = tok.text if tok.pos_ == "PROPN" else tok.lemma_.lower()
                 gender = tok.morph.get("Gender")
                 rows.append((tok.text, tok.text.lower(), lemma or tok.text.lower(),
-                             tok.pos_, gender[0] if gender else "", sid))
-    df = pd.DataFrame(rows, columns=["form", "lower", "lemma", "pos", "gender", "sent"])
+                             tok.pos_, gender[0] if gender else "", sid, first))
+                first = False
+    df = pd.DataFrame(rows, columns=["form", "lower", "lemma", "pos", "gender", "sent", "initial"])
+
+    # spaCy misses some names (Eugène, Vautrin) and lowercases them like ordinary
+    # words. A word written with a capital nearly every time it is not the first
+    # word of a sentence is treated as a name.
+    capital = df["form"].str[:1].str.isupper()
+    inside = ~df["initial"]
+    stats = (pd.DataFrame({"lower": df["lower"], "cap": capital & inside, "inside": inside})
+             .groupby("lower").sum())
+    names = stats.index[(stats["inside"] >= 3) & (stats["cap"] >= 0.8 * stats["inside"])]
+    is_name = df["lower"].isin(names)
+    usual = (df[is_name & capital].groupby("lower")["form"]
+             .agg(lambda s: s.value_counts().index[0]))
+    df.loc[is_name, "pos"] = "PROPN"
+    df.loc[is_name, "lemma"] = df.loc[is_name, "lower"].map(usual).fillna(df.loc[is_name, "form"])
+
+    df = df.drop(columns="initial")
     for c in ["form", "lower", "lemma", "pos", "gender"]:
         df[c] = df[c].astype("category")
     return df, sentences
@@ -321,17 +341,34 @@ def meaning_store():
     return {}
 
 
-def lookup_meanings(word, store=None):
-    """French entries for a word on English Wiktionary. Network errors are not stored."""
-    if store is None:
-        store = meaning_store()
+@st.cache_resource(show_spinner=False)
+def wiktionary_session():
+    session = requests.Session()
+    session.headers.update(USER_AGENT)
+    return session
+
+
+def lookup_meanings(word):
+    """French entries for a word on English Wiktionary. Network errors are not stored.
+
+    Wikimedia refuses bursts of requests (status 429), so words are looked up one
+    at a time, waiting when asked to."""
+    store = meaning_store()
     if word in store:
         return store[word]
     url = "https://en.wiktionary.org/api/rest_v1/page/definition/" + quote(word, safe="")
-    try:
-        r = requests.get(url, headers=USER_AGENT, timeout=10)
-    except requests.RequestException:
-        return None
+    for attempt in range(3):
+        try:
+            r = wiktionary_session().get(url, timeout=10)
+        except requests.RequestException:
+            return None
+        if r.status_code != 429:
+            break
+        try:
+            wait = float(r.headers.get("retry-after", 2))
+        except ValueError:
+            wait = 2
+        time.sleep(min(wait, 10))
     if r.status_code == 404:
         store[word] = []
         return []
@@ -352,9 +389,20 @@ def lookup_meanings(word, store=None):
 
 
 def lookup_many(words):
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        store = meaning_store()   # fetched here: worker threads cannot reach Streamlit's cache
-        return dict(zip(words, pool.map(lambda w: lookup_meanings(w, store), words)))
+    """Look up several words one by one, with a progress bar for new ones."""
+    store = meaning_store()
+    new = [w for w in words if w not in store]
+    bar = st.progress(0.0, "Looking up English meanings (only the first time)...") if new else None
+    result = {}
+    for w in words:
+        result[w] = lookup_meanings(w)
+        if bar and w in new:
+            done = new.index(w) + 1
+            bar.progress(done / len(new), f"Looking up English meanings (only the first time): "
+                                          f"{done} of {len(new)}")
+    if bar:
+        bar.empty()
+    return result
 
 
 def short_meaning(entries, pos):
@@ -451,6 +499,9 @@ def highlight(sentence, forms):
 
 
 def slug(text):
+    """'Le Père Goriot' -> 'le_pere_goriot'."""
+    text = unicodedata.normalize("NFKD", text.replace("œ", "oe").replace("Œ", "OE"))
+    text = text.encode("ascii", "ignore").decode()
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
 
@@ -609,8 +660,7 @@ with tab_vocab:
 
         meanings = {}
         if show_meanings and len(vocab):
-            with st.spinner("Looking up English meanings..."):
-                meanings = lookup_many(list(vocab["lemma"]))
+            meanings = lookup_many(list(vocab["lemma"]))
             missing = sum(1 for m in meanings.values() if m is None)
             if missing:
                 st.warning(f"Wiktionary did not answer for {missing} words. "
