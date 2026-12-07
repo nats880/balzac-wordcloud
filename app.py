@@ -162,8 +162,21 @@ WORD_TYPES = {
 COUNT_MODES = ["Dictionary form (lemma)", "Exact word form"]
 LANG_CHOICES = {"French (original)": ["fr"], "English (translation)": ["en"],
                 "Both, side by side": ["fr", "en"]}
-COLORMAPS = ["viridis", "plasma", "inferno", "magma", "cividis", "Dark2", "tab10", "copper"]
-BACKGROUNDS = ["white", "black", "lightyellow", "lightgrey"]
+# Colour schemes: the plotting library's name (kept in share links) and a plain name.
+COLORMAP_NAMES = {
+    "viridis": "Purple, green and yellow",
+    "plasma": "Blue, pink and yellow",
+    "inferno": "Black, red and yellow",
+    "magma": "Black, pink and cream",
+    "cividis": "Blue and yellow",
+    "Dark2": "Mixed dark colours",
+    "tab10": "Mixed bright colours",
+    "copper": "Black to copper",
+}
+COLORMAPS = list(COLORMAP_NAMES)
+BACKGROUND_NAMES = {"white": "White", "black": "Black", "lightyellow": "Cream",
+                    "lightgrey": "Light grey"}
+BACKGROUNDS = list(BACKGROUND_NAMES)
 SHAPES = ["Rectangle", "Circle", "Heart"]
 
 ILLUSTRATION = re.compile(r"\[Illustration[^\]]*\]")
@@ -769,8 +782,13 @@ group_words = {lang: tuple(sorted({w for code, group in LEAVE_OUT.items()
 
 with st.sidebar.expander("Appearance"):
     max_words = st.slider("Maximum words", 50, 400, step=25, key="max_words")
-    colormap = st.selectbox("Colour scheme", COLORMAPS, key="colormap")
-    background = st.selectbox("Background", BACKGROUNDS, key="background")
+    colormap = st.selectbox(
+        "Colour scheme", COLORMAPS, key="colormap", format_func=COLORMAP_NAMES.get,
+        help="The first five schemes change evenly from dark to light, so they stay easy "
+             "to tell apart for people with colour blindness. **Blue and yellow** is "
+             "designed especially for them.")
+    background = st.selectbox("Background", BACKGROUNDS, key="background",
+                              format_func=BACKGROUND_NAMES.get)
     shape = st.selectbox("Shape", SHAPES, key="shape")
     uploaded = st.file_uploader(
         "Or upload your own shape (dark shape on white background)", type=["png", "jpg", "jpeg"])
