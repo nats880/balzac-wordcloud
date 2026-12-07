@@ -397,7 +397,7 @@ def font_css(name):
             for w, weight in (("regular", 400), ("bold", 700)))
     return f"""<style>
 {faces}
-.stApp, .stApp *:not([data-testid="stIconMaterial"]):not(code) {{
+.stApp, body *:not([data-testid="stIconMaterial"]):not(code) {{
     font-family: 'Reading font', 'Source Sans', sans-serif !important;
 }}
 </style>"""
@@ -740,7 +740,7 @@ word_type = st.sidebar.selectbox(
 
 st.sidebar.subheader("Words to leave out")
 st.sidebar.caption("Word cloud makers usually leave out words that are very frequent but "
-                   "say little about the story. Tick the groups to leave out. Hover over ⓘ "
+                   "say little about the story. Tick the groups to leave out. Hover over a ? "
                    "to see every word in a group.")
 hide_names = st.sidebar.checkbox(
     "Character and place names · Rastignac, Paris", key="hide_names",
