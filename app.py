@@ -469,11 +469,16 @@ def lemma_table(work_index):
     return table
 
 
+TITLES = {"monsieur", "madame", "mademoiselle", "monseigneur"}
+
+
 def with_article(lemma, pos, gender):
     """'la femme', 'le temps', "l'or (m.)" for nouns; the word alone otherwise."""
     if pos != "NOUN" or gender not in ("Masc", "Fem"):
         return lemma
     abbr = "(m.)" if gender == "Masc" else "(f.)"
+    if lemma in TITLES:   # used as titles, without an article: "madame Vauquer"
+        return f"{lemma} {abbr}"
     first = lemma[0].lower()
     if first in "aâàeéèêëiîïoôœuûùy":
         return f"l'{lemma} {abbr}"
