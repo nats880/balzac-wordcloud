@@ -192,6 +192,12 @@ def get_text(work_index, lang):
 # ---------------------------------------------------------------------------
 # Language analysis (spaCy): dictionary forms, word types, gender, sentences
 # ---------------------------------------------------------------------------
+# Words that show a French noun's gender when they come right before it. (mon, ton
+# and son are left out: they also go before feminine words starting with a vowel.)
+MASC_ARTICLES = {"le", "un", "ce", "cet", "du", "au"}
+FEM_ARTICLES = {"la", "une", "cette", "ma", "ta", "sa"}
+
+
 @st.cache_resource(show_spinner=False)
 def load_nlp(lang):
     import spacy
@@ -219,10 +225,13 @@ def analyse(work_index, lang):
                     continue
                 lemma = tok.text if tok.pos_ == "PROPN" else tok.lemma_.lower()
                 gender = tok.morph.get("Gender")
+                prev = doc[tok.i - 1].lower_ if tok.i > 0 else ""
+                article = "Masc" if prev in MASC_ARTICLES else "Fem" if prev in FEM_ARTICLES else ""
                 rows.append((tok.text, tok.text.lower(), lemma or tok.text.lower(),
-                             tok.pos_, gender[0] if gender else "", sid, first))
+                             tok.pos_, gender[0] if gender else "", article, sid, first))
                 first = False
-    df = pd.DataFrame(rows, columns=["form", "lower", "lemma", "pos", "gender", "sent", "initial"])
+    df = pd.DataFrame(rows, columns=["form", "lower", "lemma", "pos", "gender", "article",
+                                     "sent", "initial"])
 
     # spaCy misses some names (Eugène, Vautrin) and lowercases them like ordinary
     # words. A word written with a capital nearly every time it is not the first
@@ -239,7 +248,7 @@ def analyse(work_index, lang):
     df.loc[is_name, "lemma"] = df.loc[is_name, "lower"].map(usual).fillna(df.loc[is_name, "form"])
 
     df = df.drop(columns="initial")
-    for c in ["form", "lower", "lemma", "pos", "gender"]:
+    for c in ["form", "lower", "lemma", "pos", "gender", "article"]:
         df[c] = df[c].astype("category")
     return df, sentences
 
@@ -433,6 +442,23 @@ def lemma_table(work_index):
     table["lemma"] = table["lemma"].astype(str)
     table["pos"] = table["pos"].astype(str)
     table["gender"] = table["gender"].astype(str)
+
+    # spaCy guesses gender word by word and sometimes gets it wrong (it can call
+    # monsieur feminine). The articles in front of a noun across the whole novel
+    # are a better guide: use them when there are enough and they agree.
+    cues = (words[words["article"] != ""].groupby(["lemma", "article"], observed=True)
+            .size().unstack(fill_value=0))
+    cues.columns = cues.columns.astype(str)
+    for g in ("Masc", "Fem"):
+        if g not in cues:
+            cues[g] = 0
+    cues.index = cues.index.astype(str)
+    total = cues["Masc"] + cues["Fem"]
+    by_article = pd.Series("", index=cues.index)
+    by_article[(total >= 2) & (cues["Masc"] >= 0.7 * total)] = "Masc"
+    by_article[(total >= 2) & (cues["Fem"] >= 0.7 * total)] = "Fem"
+    from_articles = table["lemma"].map(by_article).fillna("")
+    table["gender"] = from_articles.where(from_articles != "", table["gender"])
     table = table[table["count"] > 0].sort_values("count", ascending=False).reset_index(drop=True)
     table["rank"] = range(1, len(table) + 1)
     return table
@@ -452,7 +478,8 @@ def with_article(lemma, pos, gender):
 
 
 def gender_name(pos, gender):
-    if pos not in ("NOUN", "ADJ") or not gender:
+    # Only nouns have a fixed gender; adjectives agree with the noun they describe.
+    if pos != "NOUN" or not gender:
         return ""
     return {"Masc": "masculine", "Fem": "feminine"}.get(gender, "")
 
