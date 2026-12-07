@@ -6,7 +6,9 @@ import csv
 import html
 import io
 import json
+import os
 import re
+import tempfile
 import time
 import unicodedata
 from urllib.parse import quote
@@ -94,7 +96,57 @@ vôtre vous vu y
 ENGLISH_STOPWORDS = {w.lower() for w in STOPWORDS} | {"be", "have", "do", "upon"}
 
 STOPWORDS_BY_LANG = {"fr": FRENCH_STOPWORDS, "en": ENGLISH_STOPWORDS}
-DEFAULT_EXCLUDE = {"fr": "dire, monsieur, madame", "en": "say, mr, mrs"}
+
+# Groups of words that word cloud makers usually leave out: frequent words that
+# say little about a story. Each: (label, examples in both languages, ticked at
+# the start, French dictionary forms, English dictionary forms).
+LEAVE_OUT = {
+    "address": ("Forms of address", "monsieur, madame · Mr, Mrs", True,
+                "monsieur madame mademoiselle messieurs mesdames mesdemoiselles monseigneur sieur",
+                "mr mrs miss sir madam madame monsieur mademoiselle mme mlle"),
+    "speech": ("Speech verbs", "dire, répondre · say, reply", True,
+               "dire répondre demander écrier reprendre ajouter crier répliquer murmurer exclamer",
+               "say reply ask cry exclaim answer add rejoin murmur tell"),
+    "verbs": ("Very common verbs", "faire, aller · make, go", False,
+              "être avoir faire aller venir pouvoir vouloir savoir voir devoir prendre donner "
+              "mettre falloir trouver croire",
+              "be have do make go come can will know see take give get let seem think"),
+    "vague": ("Vague words", "chose, fois · thing, time", False,
+              "chose fois sorte manière façon moment rien",
+              "thing time way kind sort moment nothing something anything"),
+    "numbers": ("Numbers", "deux, cent · two, hundred", False,
+                "un deux trois quatre cinq six sept huit neuf dix onze douze quinze vingt trente "
+                "quarante cinquante soixante cent mille million premier second deuxième troisième",
+                "one two three four five six seven eight nine ten eleven twelve fifteen twenty "
+                "thirty forty fifty sixty hundred thousand million first second third"),
+    "nobility": ("Titles of nobility", "comte, baron · count, baron", False,
+                 "comte comtesse baron baronne marquis marquise duc duchesse vicomte vicomtesse "
+                 "prince princesse chevalier",
+                 "count countess baron baroness marquis marquise duke duchess viscount "
+                 "viscountess prince princess chevalier"),
+}
+
+# Fonts chosen for readability. All four have every French accented letter.
+CDN = "https://cdn.jsdelivr.net/gh/"
+FONTS = {
+    "Atkinson Hyperlegible": dict(
+        about="Made by the Braille Institute for readers with low vision: letters that "
+              "look alike elsewhere (I, l, 1 or O, 0) have clearly different shapes.",
+        regular=CDN + "google/fonts@main/ofl/atkinsonhyperlegible/AtkinsonHyperlegible-Regular.ttf",
+        bold=CDN + "google/fonts@main/ofl/atkinsonhyperlegible/AtkinsonHyperlegible-Bold.ttf"),
+    "Lexend": dict(
+        about="Wide letters with generous spacing, designed to make reading less tiring.",
+        regular=CDN + "google/fonts@main/ofl/lexend/Lexend%5Bwght%5D.ttf",   # all weights in one
+        bold=CDN + "googlefonts/lexend@main/fonts/lexend/ttf/Lexend-Bold.ttf"),
+    "OpenDyslexic": dict(
+        about="Letters weighted at the bottom, which some readers with dyslexia find easier.",
+        regular=CDN + "antijingoist/opendyslexic@master/compiled/OpenDyslexic-Regular.otf",
+        bold=CDN + "antijingoist/opendyslexic@master/compiled/OpenDyslexic-Bold.otf"),
+    "Source Sans": dict(
+        about="Streamlit's standard font: plain and compact.",
+        regular=CDN + "adobe-fonts/source-sans@release/TTF/SourceSans3-Regular.ttf",
+        bold=CDN + "adobe-fonts/source-sans@release/TTF/SourceSans3-Bold.ttf"),
+}
 LANG_NAME = {"fr": "French original", "en": "English translation"}
 
 CONTENT_POS = ["NOUN", "PROPN", "VERB", "ADJ", "ADV"]
@@ -319,9 +371,41 @@ def shape_mask(shape, upload):
     return np.where(outside, 255, 0).astype(np.uint8)
 
 
+@st.cache_resource(show_spinner=False)
+def font_file(name):
+    """Download a font's bold file once and return its path. Raises on failure,
+    so a failed download is tried again next time."""
+    url = FONTS[name]["bold"]
+    r = requests.get(url, timeout=30, headers=USER_AGENT)
+    r.raise_for_status()
+    path = os.path.join(tempfile.gettempdir(), "balzac_" + url.rsplit("/", 1)[-1])
+    with open(path, "wb") as f:
+        f.write(r.content)
+    return path
+
+
+def font_css(name):
+    """CSS that sets the whole page in the chosen font (icons keep their own font)."""
+    font = FONTS[name]
+    if "%5Bwght%5D" in font["regular"]:   # one variable file holds every weight
+        faces = (f"@font-face {{ font-family: 'Reading font'; src: url('{font['regular']}'); "
+                 "font-weight: 100 900; font-display: swap; }")
+    else:
+        faces = "\n".join(
+            f"@font-face {{ font-family: 'Reading font'; src: url('{font[w]}'); "
+            f"font-weight: {weight}; font-display: swap; }}"
+            for w, weight in (("regular", 400), ("bold", 700)))
+    return f"""<style>
+{faces}
+.stApp, .stApp *:not([data-testid="stIconMaterial"]):not(code) {{
+    font-family: 'Reading font', 'Source Sans', sans-serif !important;
+}}
+</style>"""
+
+
 @st.cache_data(show_spinner=False, max_entries=80)
 def build_cloud(work_index, lang, count_mode, pos_list, extra,
-                max_words, colormap, background, shape, upload):
+                max_words, colormap, background, shape, upload, font):
     counts, _ = word_counts(work_index, lang, count_mode, pos_list, extra)
     top = counts.head(max_words)
     freqs = dict(zip(top["display"], top["count"]))
@@ -330,7 +414,11 @@ def build_cloud(work_index, lang, count_mode, pos_list, extra,
     mask = shape_mask(shape, upload)
     if isinstance(mask, str):
         mask = None
-    wc = WordCloud(width=1200, height=700, background_color=background,
+    try:
+        font_path = font_file(font)
+    except requests.RequestException:
+        font_path = None   # the word cloud library's own font
+    wc = WordCloud(width=1200, height=700, background_color=background, font_path=font_path,
                    colormap=colormap, max_words=max_words, mask=mask,
                    random_state=42, prefer_horizontal=0.9)
     wc.generate_from_frequencies(freqs)
@@ -571,8 +659,17 @@ if "settings_loaded" not in st.session_state:
         "novel": 0, "language": "French (original)", "count_mode": COUNT_MODES[0],
         "word_type": "All content words", "hide_names": True, "max_words": 200,
         "colormap": "viridis", "background": "white", "shape": "Rectangle",
-        "exclude_fr": DEFAULT_EXCLUDE["fr"], "exclude_en": DEFAULT_EXCLUDE["en"],
+        "font": "Atkinson Hyperlegible", "exclude_fr": [], "exclude_en": [],
     }
+    for code, group in LEAVE_OUT.items():
+        defaults[f"leave_{code}"] = group[2]
+    if "out" in q:   # the ticked groups, for example out=names,address,speech
+        ticked = q["out"].split(",")
+        defaults["hide_names"] = "names" in ticked
+        for code in LEAVE_OUT:
+            defaults[f"leave_{code}"] = code in ticked
+    if q.get("font") in [slug(f) for f in FONTS]:
+        defaults["font"] = next(f for f in FONTS if slug(f) == q["font"])
     if q.get("novel") in NOVEL_SLUGS:
         defaults["novel"] = NOVEL_SLUGS.index(q["novel"])
     if q.get("lang") in LANG_CODES:
@@ -592,8 +689,9 @@ if "settings_loaded" not in st.session_state:
     if q.get("shape", "").capitalize() in SHAPES:
         defaults["shape"] = q["shape"].capitalize()
     for lang in ("fr", "en"):
-        if f"x{lang}" in q:
-            defaults[f"exclude_{lang}"] = q[f"x{lang}"]
+        if q.get(f"x{lang}"):
+            defaults[f"exclude_{lang}"] = list(dict.fromkeys(
+                w.strip().lower() for w in q[f"x{lang}"].split(",") if w.strip()))
     if q.get("word"):
         st.session_state["study_word"] = q["word"]
     st.session_state.update(defaults)
@@ -612,31 +710,62 @@ work_index = st.sidebar.selectbox("Choose a novel", range(len(WORKS)),
 language = st.sidebar.radio("Word cloud language", list(LANG_CHOICES), key="language")
 langs = LANG_CHOICES[language]
 
+font = st.sidebar.selectbox(
+    "Font (page and word cloud)", list(FONTS), key="font",
+    help="\n\n".join(f"**{name}**: {f['about']}" for name, f in FONTS.items())
+         + "\n\nTo make everything bigger, use your browser's zoom (Ctrl and + on Windows, "
+           "Cmd and + on a Mac).")
+st.sidebar.caption(FONTS[font]["about"])
+st.markdown(font_css(font), unsafe_allow_html=True)
+
 st.sidebar.subheader("What to count")
 count_mode = st.sidebar.radio(
     "Count words as", COUNT_MODES, key="count_mode",
-    help="Dictionary form groups every form of a word together: était, sont and fut "
-         "all count as être; belle and beaux count as beau.")
-word_type = st.sidebar.selectbox("Word types", list(WORD_TYPES), key="word_type")
+    help="**Dictionary form** counts all the forms of a word as one word, the form you "
+         "would look up in a dictionary.\n\n"
+         "English: *was*, *is* and *were* all count as *be*; *children* counts as *child*; "
+         "*went* counts as *go*.\n\n"
+         "French: *était*, *sont* and *fut* (was, are, was) all count as *être* (to be); "
+         "*belle* and *beaux* (beautiful) count as *beau*.\n\n"
+         "**Exact word form** counts each spelling separately, so *was* and *is* are two "
+         "different words.")
+word_type = st.sidebar.selectbox(
+    "Word types", list(WORD_TYPES), key="word_type",
+    help="**Nouns** name people, things and ideas: *woman*, *house*, *money* "
+         "(*femme*, *maison*, *argent*).\n\n"
+         "**Adjectives** describe them: *poor*, *young* (*pauvre*, *jeune*).\n\n"
+         "**Verbs** are actions and states: *love*, *go* (*aimer*, *aller*).\n\n"
+         "**Adverbs** describe how, when or how much: *soon*, *very* (*bientôt*, *très*).\n\n"
+         "**Names** are characters and places: *Rastignac*, *Paris*.")
+
+st.sidebar.subheader("Words to leave out")
+st.sidebar.caption("Word cloud makers usually leave out words that are very frequent but "
+                   "say little about the story. Tick the groups to leave out. Hover over ⓘ "
+                   "to see every word in a group.")
 hide_names = st.sidebar.checkbox(
-    "Hide character and place names", key="hide_names",
+    "Character and place names · Rastignac, Paris", key="hide_names",
     disabled=word_type != "All content words",
-    help="Names such as Rastignac or Vautrin often fill the cloud. Hide them to see "
-         "the vocabulary.")
+    help="Names such as Rastignac or Vautrin often fill the cloud. Leave them out to see "
+         "the vocabulary. (Only for All content words.)")
+for code, (label, examples, _, fr_words, en_words) in LEAVE_OUT.items():
+    st.sidebar.checkbox(
+        f"{label} · {examples}", key=f"leave_{code}",
+        help=f"**French:** {', '.join(fr_words.split())}\n\n"
+             f"**English:** {', '.join(en_words.split())}")
+st.sidebar.caption("Little words such as *the*, *and*, *of* (*le*, *et*, *de*) are always "
+                   "left out. To remove one particular word, use the box above the word "
+                   "cloud.")
+
 pos_list = list(WORD_TYPES[word_type])
 if word_type == "All content words" and hide_names:
     pos_list.remove("PROPN")
 pos_list = tuple(pos_list)
 
-extras = {}
-for lang in ("fr", "en"):
-    # Both boxes are always shown: Streamlit forgets the text of a hidden box.
-    raw = st.sidebar.text_input(
-        f"{'French' if lang == 'fr' else 'English'} words to exclude (comma-separated)",
-        key=f"exclude_{lang}")
-    extras[lang] = tuple(sorted({w.strip().lower() for w in raw.split(",") if w.strip()}))
-st.sidebar.caption("Common words such as le, la, de (French) or the, and, of (English) "
-                   "are always left out.")
+# Words left out by the ticked groups, by language.
+group_words = {lang: tuple(sorted({w for code, group in LEAVE_OUT.items()
+                                   if st.session_state[f"leave_{code}"]
+                                   for w in group[3 if lang == "fr" else 4].split()}))
+               for lang in ("fr", "en")}
 
 with st.sidebar.expander("Appearance"):
     max_words = st.slider("Maximum words", 50, 400, step=25, key="max_words")
@@ -680,6 +809,9 @@ with tab_vocab:
     st.markdown("The most frequent French words in the novel, by dictionary form, with "
                 "their English meanings. Names and very common words are left out. "
                 "**Click a row** to study that word in the Word study tab.")
+    st.caption("No French needed: every word comes with its English meaning. *(m.)* and "
+               "*(f.)* show whether a French noun is masculine or feminine, which decides "
+               "the words used with it (*le*/*la*, *un*/*une*).")
     if prepare("fr"):
         df_fr, sentences_fr = analyse(work_index, "fr")
         table = lemma_table(work_index)
@@ -760,7 +892,10 @@ with tab_study:
 
         word = st.selectbox(
             "Choose a French word (type to search)", options, key="study_word",
-            format_func=lambda w: f"{w} ({counts[w]})")
+            format_func=lambda w: f"{w} ({counts[w]})",
+            help="Words are listed from most to least frequent, with how many times each "
+                 "appears. Not sure of the French? Find the word in the Vocabulary tab by "
+                 "its English meaning and click it.")
         info = table[table["lemma"] == word].iloc[0]
         rows = df_fr[df_fr["lemma"] == word]
         forms = rows["form"].astype(str).value_counts()
@@ -826,9 +961,27 @@ with tab_cloud:
                 st.markdown(f"#### {LANG_NAME[lang]}")
             if not prepare(lang):
                 continue
-            png = build_cloud(work_index, lang, count_mode, pos_list, extras[lang],
-                              max_words, colormap, background, shape, upload_bytes)
-            counts, total = word_counts(work_index, lang, count_mode, pos_list, extras[lang])
+
+            # Remove single words: pick from this cloud's most frequent words, or type one.
+            # The list is kept in exclude_<lang>, which survives while the box is hidden.
+            before, _ = word_counts(work_index, lang, count_mode, pos_list, group_words[lang])
+            removed = st.session_state[f"exclude_{lang}"]
+            options = list(dict.fromkeys(removed + [k.lower() for k in before["key"].head(150)]))
+            st.session_state[f"_remove_{lang}"] = removed
+            st.multiselect(
+                "Remove words from this cloud", options, key=f"_remove_{lang}",
+                accept_new_options=True, placeholder="Pick a word, or type one",
+                on_change=lambda lang=lang: st.session_state.update(
+                    {f"exclude_{lang}": list(dict.fromkeys(
+                        w.strip().lower() for w in st.session_state[f"_remove_{lang}"]
+                        if w.strip()))}),
+                help="The list starts with the most frequent words in this cloud. You can "
+                     "also type any other word and press Enter.")
+            extra = tuple(sorted(set(group_words[lang]) | set(st.session_state[f"exclude_{lang}"])))
+
+            png = build_cloud(work_index, lang, count_mode, pos_list, extra,
+                              max_words, colormap, background, shape, upload_bytes, font)
+            counts, total = word_counts(work_index, lang, count_mode, pos_list, extra)
             if png is None:
                 st.info("No words match these settings.")
                 continue
@@ -852,14 +1005,17 @@ params = {
     "lang": code_of(LANG_CODES, language),
     "count": code_of(COUNT_CODES, count_mode),
     "type": code_of(TYPE_CODES, word_type),
-    "names": "hide" if hide_names else "show",
+    "out": ",".join((["names"] if hide_names else [])
+                    + [code for code in LEAVE_OUT if st.session_state[f"leave_{code}"]]),
     "words": str(max_words),
     "colours": colormap,
     "bg": background,
     "shape": shape.lower(),
-    "xfr": st.session_state["exclude_fr"],
-    "xen": st.session_state["exclude_en"],
+    "font": slug(font),
 }
+for lang in ("fr", "en"):
+    if st.session_state[f"exclude_{lang}"]:
+        params[f"x{lang}"] = ",".join(st.session_state[f"exclude_{lang}"])
 if st.session_state.get("study_word"):
     params["word"] = st.session_state["study_word"]
 if dict(st.query_params) != params:
@@ -882,9 +1038,12 @@ with st.expander("How it works"):
         "18 volumes of *La Comédie humaine*. The app downloads the volume and cuts out the "
         "chosen novel using its headings.\n"
         "- The spaCy language library reads each sentence, finds each word's dictionary "
-        "form (*était* → *être*), its word type and, for nouns, its gender. It is accurate "
-        "for most words but makes some mistakes, especially with 19th-century spellings "
-        "such as *enfans* or *très-grande*.\n"
+        "form (*was* → *be*; in French, *était* → *être*), its word type and, for French "
+        "nouns, its gender. It is accurate for most words but makes some mistakes, "
+        "especially with 19th-century French spellings such as *enfans* for *enfants* "
+        "(children).\n"
+        "- The groups of words you can leave out follow the usual practice of word cloud "
+        "makers: frequent words that tell you little about the story.\n"
         "- English meanings come from Wiktionary as you browse, and are kept for later "
         "visitors.\n"
         "- Results are cached, so returning to a novel you have already viewed is instant."
